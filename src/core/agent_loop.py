@@ -247,6 +247,15 @@ def run_agent(user_msg: str, available_actions: list,
         # 深思 token/递归预算：配置驱动（默认值不变，LongCat thinking 延迟可在运行时收敛）
         max_tokens = _env_int("RAK_AGENT_MAX_TOKENS", 1024)
         recursion_limit = _env_int("RAK_AGENT_RECURSION", 12)
+        # DSH 自适应计算预算：简单诉求少思考、复杂诉求深思考（需求难度决定 token 用量）。
+        # 仅在未显式设置 env 时生效——运维显式配置优先（逃生门/精确控制）。
+        if os.environ.get("RAK_AGENT_MAX_TOKENS") is None:
+            from src.core.thinking_budget import (
+                budget_for_difficulty, estimate_difficulty,
+            )
+            dynamic = budget_for_difficulty(
+                estimate_difficulty(user_msg, len(available_actions)))
+            max_tokens = min(max_tokens, dynamic)
         model = make_langchain_anthropic(
             get_model(),
             timeout=30, max_tokens=max_tokens,

@@ -29,6 +29,23 @@ from src.core._utils import get_model
 logger = logging.getLogger(__name__)
 
 
+# ── 睡眠巩固阈值（命名常量，去魔法数字；来源见各常量注释）──
+# 这些阈值作用在 MemoryEntry.salience 上。自记忆系统改造后（见 memory_strength.py），
+# salience = importance × P_recall ∈ (0, importance] ⊆ (0, 1]，其中 P_recall 是
+# ACT-R 检索概率（Anderson & Schooler 1991）。阈值语义如下：
+#
+# 迁移到长期记忆（consolidation）对应 CLS 理论（McClelland, McNaughton & O'Reilly 1995）
+# 的"高检索性 → 海马重放到新皮层固化"：只有当记忆既重要又当前可检索时才值得固化。
+DEFAULT_CONSOLIDATION_THRESHOLD = 0.5  # salience ≥ 0.5 ⇒ importance 与检索概率都较高
+#
+# 遗忘（prune）对应突触修剪（synaptic pruning）：salience 低于该值 ⇒ 记忆既低重要性
+# 又几乎不可检索（久未访问），从长期存储移除。取 0.05（importance 和 P_recall 都低）。
+DEFAULT_PRUNE_THRESHOLD = 0.05
+#
+# 每轮巩固上限：单次睡眠整合最多迁移的记忆数（防止单轮过度写入长期层）。
+DEFAULT_MAX_CONSOLIDATION = 50
+
+
 @dataclass
 class ConsolidationResult:
     """整合结果"""
@@ -60,9 +77,9 @@ class SleepConsolidation:
                  memory_engine=None,
                  persistence_manager=None,
                  llm_client=None,
-                 consolidation_threshold: float = 0.5,
-                 prune_threshold: float = 0.05,
-                 max_consolidation_per_cycle: int = 50):
+                 consolidation_threshold: float = DEFAULT_CONSOLIDATION_THRESHOLD,
+                 prune_threshold: float = DEFAULT_PRUNE_THRESHOLD,
+                 max_consolidation_per_cycle: int = DEFAULT_MAX_CONSOLIDATION):
         """
         Args:
             memory_engine: 认知记忆引擎实例

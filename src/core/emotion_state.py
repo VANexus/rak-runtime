@@ -20,6 +20,45 @@ from typing import Optional
 logger = logging.getLogger("rak.emotion")
 
 
+# ── 情绪动力学参数（命名常量，去魔法数字；来源见各常量注释）──
+# 衰减：情绪指数趋向各自 baseline。decay_rate 对应约 5 分钟半衰期——
+#   指数趋向 baseline θ 满足 d/dt = λ(θ−x)，半衰期 T½ = ln2/λ ≈ 347s。
+#   以可读的半衰期参数表达，而非裸 0.002。
+EMOTION_DECAY_HALF_LIFE = 5 * 60.0        # 秒（≈5 分钟）
+EMOTION_DECAY_RATE = 0.002                # λ（每秒趋向速率，经验标定）
+# 各情绪维度的 baseline（中性/稳态趋向值）：
+DIM_BASELINE = {
+    "joy": 0.5,       # 喜悦：中性
+    "fear": 0.1,      # 恐惧：默认低位（安全环境）
+    "trust": 0.5,     # 信任：中性
+    "surprise": 0.0,  # 惊讶：默认无（惊讶本就该短暂）
+    "anger": 0.0,     # 愤怒：默认无
+    "sadness": 0.1,   # 悲伤：默认低位
+}
+# 各维度的衰减倍率：体现"负面/短暂情绪消退更快"的观察
+# （惊讶/恐惧/愤怒消退快于中性趋向，避免情绪卡在高位）。
+DIM_DECAY_GAIN = {
+    "joy": 1.0, "trust": 1.0, "sadness": 1.0,
+    "fear": 2.0, "anger": 2.0, "surprise": 3.0,
+}
+
+# ── 事件 → 情绪 的映射强度（emotion appraisal 强度，来源：OCC 评价理论 / 实证标定）──
+# 每个事件对若干情绪维度的增量（正=增强，负=减弱）。保持原经验值以保证行为不变，
+# 但提为命名常量，使"事件如何改变情绪"可读、可调。
+EVENT_DELTA_SUCCESS = {"joy": 0.10, "trust": 0.05, "fear": -0.05}
+EVENT_DELTA_FAILURE = {"joy": -0.10, "sadness": 0.10, "confidence_penalty": 0.15}
+EVENT_DELTA_CORRECTION = {"surprise": 0.30, "trust": -0.15, "sadness": 0.05}
+EVENT_DELTA_ANOMALY = {"fear": 0.20, "surprise": 0.10}
+EVENT_DELTA_POSITIVE = {"joy": 0.15, "trust": 0.10}
+EVENT_DELTA_NEGATIVE = {"sadness": 0.10, "trust": -0.10}
+EVENT_DELTA_NEW_INTERACTION = {"engagement": 0.10, "surprise": -0.10}
+EVENT_DELTA_REPEATED_FAILURE = {"anger": 0.10, "fear": 0.10, "joy": -0.15}
+
+# 情绪-记忆巩固调制：Yerkes-Dodson 倒 U 的峰值增益（中等唤醒最多增强 60%）；
+# 见 EmotionEngine.memory_modulation()。
+MEMORY_MOD_GAIN = 0.6
+
+
 @dataclass
 class EmotionState:
     """
@@ -51,21 +90,20 @@ class EmotionState:
         self.engagement = (self.joy + self.surprise) / 2
 
     def decay(self, dt_seconds: float):
-        """
-        情绪衰减 — 所有情绪趋向中性。
+        """情绪衰减 — 所有情绪趋向各自 baseline（指数衰减）。
 
-        这是关键：情绪不会永远保持，会随时间消退。
-        衰减速度：约 5 分钟衰减一半。
+        半衰期约 EMOTION_DECAY_HALF_LIFE（≈5 分钟）；负面/短暂情绪维度
+        用更大的 DIM_DECAY_GAIN 消退更快，避免情绪卡在高位。
         """
-        decay_rate = 0.002 * dt_seconds  # 每秒衰减 0.2%
+        decay_rate = EMOTION_DECAY_RATE * dt_seconds
 
-        # 趋向中性 (0.5) 衰减
-        self.joy = self.joy + (0.5 - self.joy) * decay_rate
-        self.fear = self.fear + (0.1 - self.fear) * decay_rate * 2  # 恐惧衰减更快
-        self.trust = self.trust + (0.5 - self.trust) * decay_rate
-        self.surprise = self.surprise + (0.0 - self.surprise) * decay_rate * 3  # 惊讶衰减最快
-        self.anger = self.anger + (0.0 - self.anger) * decay_rate * 2
-        self.sadness = self.sadness + (0.1 - self.sadness) * decay_rate
+        # 各维度趋向自己的 baseline，并按维度衰减倍率
+        self.joy = self.joy + (DIM_BASELINE["joy"] - self.joy) * decay_rate * DIM_DECAY_GAIN["joy"]
+        self.fear = self.fear + (DIM_BASELINE["fear"] - self.fear) * decay_rate * DIM_DECAY_GAIN["fear"]
+        self.trust = self.trust + (DIM_BASELINE["trust"] - self.trust) * decay_rate * DIM_DECAY_GAIN["trust"]
+        self.surprise = self.surprise + (DIM_BASELINE["surprise"] - self.surprise) * decay_rate * DIM_DECAY_GAIN["surprise"]
+        self.anger = self.anger + (DIM_BASELINE["anger"] - self.anger) * decay_rate * DIM_DECAY_GAIN["anger"]
+        self.sadness = self.sadness + (DIM_BASELINE["sadness"] - self.sadness) * decay_rate * DIM_DECAY_GAIN["sadness"]
         self.confidence_penalty *= (1 - decay_rate)  # 惩罚也衰减
 
         self.update_derived()
@@ -128,49 +166,46 @@ class EmotionEngine:
 
     # ── 事件驱动更新 ──────────────────────────────────────
 
+    @staticmethod
+    def _apply_event_deltas(state: "EmotionState", deltas: dict):
+        """按事件→情绪映射施加增减，各维度 clamp 到 [0,1]。"""
+        for dim, dv in deltas.items():
+            cur = getattr(state, dim)
+            setattr(state, dim, min(1.0, max(0.0, cur + dv)))
+
     def on_success(self, action: str = ""):
         """成功执行"""
-        self.state.joy = min(1.0, self.state.joy + 0.1)
-        self.state.trust = min(1.0, self.state.trust + 0.05)
-        self.state.fear = max(0.0, self.state.fear - 0.05)
+        self._apply_event_deltas(self.state, EVENT_DELTA_SUCCESS)
         self._log_event("success", action)
 
     def on_failure(self, action: str = ""):
         """执行失败"""
-        self.state.joy = max(0.0, self.state.joy - 0.1)
-        self.state.sadness = min(1.0, self.state.sadness + 0.1)
-        self.state.confidence_penalty = min(1.0, self.state.confidence_penalty + 0.15)
+        self._apply_event_deltas(self.state, EVENT_DELTA_FAILURE)
         self._log_event("failure", action)
 
     def on_correction(self, action: str = ""):
         """被用户纠正"""
-        self.state.surprise = min(1.0, self.state.surprise + 0.3)
-        self.state.trust = max(0.0, self.state.trust - 0.15)
-        self.state.sadness = min(1.0, self.state.sadness + 0.05)
+        self._apply_event_deltas(self.state, EVENT_DELTA_CORRECTION)
         self._log_event("correction", action)
 
     def on_anomaly(self, description: str = ""):
         """检测到异常"""
-        self.state.fear = min(1.0, self.state.fear + 0.2)
-        self.state.surprise = min(1.0, self.state.surprise + 0.1)
+        self._apply_event_deltas(self.state, EVENT_DELTA_ANOMALY)
         self._log_event("anomaly", description)
 
     def on_positive_feedback(self):
         """收到正面反馈"""
-        self.state.joy = min(1.0, self.state.joy + 0.15)
-        self.state.trust = min(1.0, self.state.trust + 0.1)
+        self._apply_event_deltas(self.state, EVENT_DELTA_POSITIVE)
         self._log_event("positive_feedback", "")
 
     def on_negative_feedback(self):
         """收到负面反馈"""
-        self.state.sadness = min(1.0, self.state.sadness + 0.1)
-        self.state.trust = max(0.0, self.state.trust - 0.1)
+        self._apply_event_deltas(self.state, EVENT_DELTA_NEGATIVE)
         self._log_event("negative_feedback", "")
 
     def on_new_interaction(self):
         """新的用户交互"""
-        self.state.engagement = min(1.0, self.state.engagement + 0.1)
-        self.state.surprise = max(0.0, self.state.surprise - 0.1)  # 惊讶消退
+        self._apply_event_deltas(self.state, EVENT_DELTA_NEW_INTERACTION)
         self._log_event("interaction", "")
 
     def on_idle(self, minutes: float):
@@ -181,9 +216,11 @@ class EmotionEngine:
 
     def on_repeated_failure(self, count: int):
         """连续失败"""
-        self.state.anger = min(1.0, self.state.anger + 0.1 * count)
-        self.state.fear = min(1.0, self.state.fear + 0.1 * count)
-        self.state.joy = max(0.0, self.state.joy - 0.15 * count)
+        self._apply_event_deltas(self.state, {
+            "anger": EVENT_DELTA_REPEATED_FAILURE["anger"] * count,
+            "fear": EVENT_DELTA_REPEATED_FAILURE["fear"] * count,
+            "joy": EVENT_DELTA_REPEATED_FAILURE["joy"] * count,
+        })
         self._log_event("repeated_failure", f"count={count}")
 
     # ── 时间驱动更新 ──────────────────────────────────────
@@ -196,6 +233,38 @@ class EmotionEngine:
         self.state.decay(dt)
 
     # ── 行为影响 ──────────────────────────────────────────
+
+    def _arousal_raw(self) -> float:
+        """纯唤醒度计算（不触发 tick/状态变化）。[0,1]"""
+        s = self.state
+        # 负性唤醒成分：应激、恐惧、惊讶；叠加投入度
+        neg = (s.stress + s.fear + s.surprise) / 3.0
+        return min(1.0, max(0.0, 0.5 * neg + 0.5 * s.engagement))
+
+    def arousal(self) -> float:
+        """情绪唤醒度（[0,1]）：由负性情绪 + 投入度合成。
+
+        唤醒度是情绪影响记忆巩固的关键轴（Yerkes-Dodson 1908；
+        McGaugh 2000 杏仁核-海马情绪记忆巩固）。
+        """
+        self.tick()
+        return self._arousal_raw()
+
+    def memory_modulation(self) -> float:
+        """情绪对记忆巩固的调制系数（Yerkes-Dodson 倒 U，归一化版）。
+
+        中等唤醒（arousal≈0.5）适度增强记忆巩固（峰值 >1），过低/过高唤醒
+        不强化（回到 1.0）。值域 [1.0, 1 + MEMORY_MOD_GAIN]。
+
+        公式：mod = 1 + gain·(1 − 4·(a − 0.5)²)，a=arousal∈[0,1]。
+        依据：McGaugh (2000, ARNN) 杏仁核-海马情绪记忆巩固，唤醒适中增强、
+        极端不强化。保守峰值 1.6（增强 ≤60%），避免 importance 失真。
+
+        Returns:
+            [1.0, 1.6] 的调制系数；在写入记忆时乘到 importance 上。
+        """
+        a = self._arousal_raw()
+        return 1.0 + MEMORY_MOD_GAIN * (1.0 - 4.0 * (a - 0.5) ** 2)
 
     def get_response_style_modifier(self) -> dict:
         """

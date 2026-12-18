@@ -346,6 +346,9 @@ class PolicyModel:
 
 # ========== 默认动作空间 ==========
 
+# 保险默认（离线/无配置兜底）。受控动作空间不应写死 Python 常量（设计原则 P3），
+# 应由硬件能力描述（data/capabilities/*.json，可 OTA）决定；
+# 此常量仅作为无任何能力配置时的保险默认，见 action_space_from_capabilities()。
 DEFAULT_ACTION_SPACE = ActionSpace(actions=[
     "shake_head", "wave_hand", "nod", "dance",
     "move_forward", "move_back", "turn_left", "turn_right",
@@ -356,6 +359,29 @@ DEFAULT_ACTION_SPACE = ActionSpace(actions=[
     "sensor_read", "camera_capture",
     "idle",  # 空闲动作
 ])
+
+
+def action_space_from_capabilities(device: Optional[str] = None,
+                                   capabilities_path: Optional[str] = None,
+                                   fallback: Optional[ActionSpace] = None) -> ActionSpace:
+    """从硬件能力描述构建反射弧动作空间（能力驱动，可 OTA）。
+
+    返回的动作空间在初始化后保持稳定——反射弧/强化学习依赖固定的动作维度，
+    不能随每次查询动态变化（否则已训练的权重维度会错乱）。
+
+    合并策略：物理执行动作来自硬件能力清单（可 OTA 决定）；认知扩展动作
+    （audio/sensor/camera）不在物理动作清单里，故取并集保留，避免反射弧
+    丢失读传感器/拍照等非物理执行能力。
+
+    无可用能力配置时返回 fallback（默认 DEFAULT_ACTION_SPACE 保险兜底）。
+    """
+    from src.core.capabilities import load_actions
+    base = fallback or DEFAULT_ACTION_SPACE
+    physical = load_actions(device=device, capabilities_path=capabilities_path,
+                            fallback=list(base.actions))
+    # 反射弧扩展动作（非物理执行）：能力文件未必列出，需保留
+    reflex_extras = [a for a in base.actions if a not in physical]
+    return ActionSpace(actions=physical + reflex_extras)
 
 
 class PolicyModelManager:
