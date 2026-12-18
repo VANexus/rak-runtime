@@ -22,6 +22,28 @@ logger = logging.getLogger(__name__)
 
 from src.core._utils import get_model, thinking_extra
 
+# ── 记忆 importance 基线（命名常量，去魔法数字）──
+# 记录决策记忆时的基础重要性；再由情绪唤醒调制（McGaugh 2000 情绪记忆巩固）。
+SUCCESS_MEMORY_IMPORTANCE = 0.6      # 成功决策：较重要
+FAILURE_MEMORY_IMPORTANCE = 0.4      # 失败决策：次重要（动作轨迹仍值得记）
+TEXT_DECISION_IMPORTANCE = 0.7       # 语音/文本指令分解：明确指令较高重要
+
+
+def _emotional_importance(base: float) -> float:
+    """用当前情绪唤醒度调制记忆 importance（Yerkes-Dodson 倒 U，归一化）。
+
+    中等唤醒（情绪投入）增强巩固、极端唤醒不强化；情绪引擎不可用时返回基线
+    （优雅降级，不因单组件故障改变记忆写入）。
+    """
+    emo = _get_emotion_engine()
+    if emo is None:
+        return base
+    try:
+        mod = emo.memory_modulation()   # ∈ [1.0, 1+MEMORY_MOD_GAIN]
+        return min(1.0, base * mod)
+    except Exception:
+        return base
+
 # ========== 延迟初始化 ==========
 
 _memory_engine = None
@@ -486,9 +508,10 @@ def _get_policy_model():
         if _policy_model is not None:
             return _policy_model if _policy_model is not False else None
         try:
-            from src.core.policy_model import PolicyModelManager, DEFAULT_ACTION_SPACE
+            from src.core.policy_model import PolicyModelManager, action_space_from_capabilities
             _policy_model = PolicyModelManager()
-            _policy_model.get_or_create("default", DEFAULT_ACTION_SPACE)
+            _policy_model.get_or_create("default",
+                                        action_space_from_capabilities())
             logger.info("策略模型（基底神经节）初始化成功")
         except Exception as e:
             logger.warning("策略模型初始化失败: %s", e)
@@ -1783,7 +1806,8 @@ class DecisionEngine:
             memory.remember(
                 content=content,
                 memory_type="episodic",
-                importance=0.6 if success else 0.4,
+                importance=_emotional_importance(
+                    SUCCESS_MEMORY_IMPORTANCE if success else FAILURE_MEMORY_IMPORTANCE),
                 metadata={"trace_id": trace_id, "action": action, "success": success},
             )
 
@@ -1798,7 +1822,8 @@ class DecisionEngine:
                 try:
                     mem_id = super_mem.remember(
                         content=content, memory_type="episodic", scope="default",
-                        importance=0.6 if success else 0.4,
+                        importance=_emotional_importance(
+                    SUCCESS_MEMORY_IMPORTANCE if success else FAILURE_MEMORY_IMPORTANCE),
                         metadata={"trace_id": trace_id, "action": action, "success": success},
                     )
                     self._index_memory_graph(mem_id, content, scope="default")
@@ -1822,7 +1847,7 @@ class DecisionEngine:
             memory.remember(
                 content=content,
                 memory_type="episodic",
-                importance=0.7,
+                importance=_emotional_importance(TEXT_DECISION_IMPORTANCE),
                 metadata={"trace_id": trace_id, "asr_text": text,
                           "actions": action_names, "llm_used": llm_used},
             )
@@ -1832,7 +1857,7 @@ class DecisionEngine:
                 try:
                     mem_id = super_mem.remember(
                         content=content, memory_type="episodic", scope="default",
-                        importance=0.7,
+                        importance=_emotional_importance(TEXT_DECISION_IMPORTANCE),
                         metadata={"trace_id": trace_id, "asr_text": text,
                                   "actions": action_names, "llm_used": llm_used},
                     )

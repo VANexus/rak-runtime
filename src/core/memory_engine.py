@@ -45,7 +45,8 @@ class MemoryEntry:
     created_at: float = 0.0          # 创建时间
     last_accessed: float = 0.0       # 最后访问时间
     access_count: int = 0            # 访问次数
-    decay_rate: float = 0.01         # 衰减率
+    decay_rate: float = 0.01         # 衰减率（持久化 schema 兼容保留；salience 已迁移到 ACT-R，见 memory_strength）
+    access_times: List[float] = field(default_factory=list)  # 每次访问时间戳（ACT-R 累加式激活需要）
 
     def __post_init__(self):
         if self.created_at == 0.0:
@@ -60,15 +61,21 @@ class MemoryEntry:
 
     @property
     def salience(self) -> float:
-        """显著性 = 重要性 × 新鲜度 × 访问频率"""
-        freshness = max(0.1, 1.0 - self.age_hours * self.decay_rate)
-        frequency = min(1.0, self.access_count * 0.1)
-        return self.importance * freshness * (1.0 + frequency)
+        """显著度 = 语义重要性 × ACT-R 激活召回概率（Anderson & Schooler 1991）。
+
+        论文支撑替代旧的线性近似（freshness = 1 − age·decay）。ACT-R 累加式
+        激活对频繁且近期的访问给出高显著性，久未访问则幂律衰减但永不归零。
+        """
+        from src.core.memory_strength import memory_salience
+        times = self.access_times or [self.created_at]
+        return memory_salience(self.importance, times)
 
     def touch(self):
-        """访问记忆（更新时间和计数）"""
-        self.last_accessed = time.time()
+        """访问记忆（记录本次访问时间戳 + 更新计数）"""
+        now = time.time()
+        self.last_accessed = now
         self.access_count += 1
+        self.access_times.append(now)
 
 
 @dataclass
@@ -602,6 +609,24 @@ class CognitiveMemoryEngine:
 
     # ========== 持久化 ==========
 
+    @staticmethod
+    def _parse_meta(raw) -> dict:
+        """解析持久化返回的 metadata。
+
+        SQLite 的 metadata 列是 TEXT（save 时 json.dumps），而 load 侧返回的是
+        JSON 字符串而非 dict；兼容 dict 与 str 两种来源，防御损坏 JSON。
+        """
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw:
+            try:
+                import json as _json
+                parsed = _json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (ValueError, TypeError):
+                return {}
+        return {}
+
     def _load_from_persistence(self):
         """从持久化存储加载历史记忆"""
         if not self.persistence:
@@ -614,6 +639,7 @@ class CognitiveMemoryEngine:
 
             loaded = 0
             for mem_dict in long_term_data:
+                _meta = self._parse_meta(mem_dict.get("metadata"))
                 entry = MemoryEntry(
                     id=mem_dict["id"],
                     content=mem_dict["content"],
@@ -621,11 +647,13 @@ class CognitiveMemoryEngine:
                     layer=mem_dict.get("layer", "long_term"),
                     importance=mem_dict.get("importance", 0.5),
                     embedding=embeddings_map.get(mem_dict["id"], []),
-                    metadata=mem_dict.get("metadata", {}),
+                    metadata=_meta,
                     created_at=mem_dict.get("created_at", 0),
                     last_accessed=mem_dict.get("last_accessed", 0),
                     access_count=mem_dict.get("access_count", 0),
                     decay_rate=mem_dict.get("decay_rate", 0.01),
+                    # ACT-R 访问历史：从 metadata 恢复（旧数据无此 key → 空，回退 created_at 单点）
+                    access_times=list(_meta.get("_access_times", [])),
                 )
                 self.long_term.add(entry)
                 loaded += 1
@@ -633,16 +661,18 @@ class CognitiveMemoryEngine:
             # 加载短期记忆
             short_term_data = self.persistence.load_short_term()
             for mem_dict in short_term_data:
+                _meta = self._parse_meta(mem_dict.get("metadata"))
                 entry = MemoryEntry(
                     id=mem_dict["id"],
                     content=mem_dict["content"],
                     memory_type=mem_dict["memory_type"],
                     layer="short_term",
                     importance=mem_dict.get("importance", 0.5),
-                    metadata=mem_dict.get("metadata", {}),
+                    metadata=_meta,
                     created_at=mem_dict.get("created_at", 0),
                     last_accessed=mem_dict.get("last_accessed", 0),
                     access_count=mem_dict.get("access_count", 0),
+                    access_times=list(_meta.get("_access_times", [])),
                 )
                 self.short_term.add(entry)
                 loaded += 1
@@ -661,6 +691,10 @@ class CognitiveMemoryEngine:
         try:
             # 保存长期记忆
             for entry in self.long_term.items.values():
+                meta = dict(entry.metadata)
+                # ACT-R 访问历史持久化：挂到 metadata（JSON 可序列化，免 schema 迁移）
+                if entry.access_times:
+                    meta["_access_times"] = entry.access_times
                 self.persistence.save_long_term(
                     entry={
                         "id": entry.id,
@@ -668,7 +702,7 @@ class CognitiveMemoryEngine:
                         "memory_type": entry.memory_type,
                         "layer": "long_term",
                         "importance": entry.importance,
-                        "metadata": entry.metadata,
+                        "metadata": meta,
                         "created_at": entry.created_at,
                         "last_accessed": entry.last_accessed,
                         "access_count": entry.access_count,
@@ -680,12 +714,15 @@ class CognitiveMemoryEngine:
             # 保存短期记忆
             short_term_list = []
             for entry in self.short_term.values():
+                meta = dict(entry.metadata)
+                if entry.access_times:
+                    meta["_access_times"] = entry.access_times
                 short_term_list.append({
                     "id": entry.id,
                     "content": entry.content,
                     "memory_type": entry.memory_type,
                     "importance": entry.importance,
-                    "metadata": entry.metadata,
+                    "metadata": meta,
                     "created_at": entry.created_at,
                     "last_accessed": entry.last_accessed,
                     "access_count": entry.access_count,
